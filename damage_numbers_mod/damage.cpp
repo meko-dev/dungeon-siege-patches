@@ -15,7 +15,10 @@ static void RelativeJump(unsigned char* bytes,uintptr_t from,uintptr_t to,unsign
 #include <float.h>
 
 struct Vec3 { float x,y,z; };
-struct Hit { Vec3 world; float loss; DWORD born; bool active; };
+struct SiegePos { Vec3 pos; uint32_t node; };
+static constexpr DWORD kBatchDebounceMs=200;
+static constexpr DWORD kFloatDurationMs=1150;
+struct Hit { void* target; SiegePos siegePos; float loss; DWORD lastHit; bool active; };
 static Hit hits[128];
 static unsigned nextHit;
 static SRWLOCK hitLock=SRWLOCK_INIT;
@@ -48,19 +51,36 @@ static void __cdecl CaptureLoss(void* aspect,float newLife) {
     if(!go || !Field<void*>(go,0) || Native<UnaryBool>(0x1aeed6)(go)) return;
     void* placement=Field<void*>(go,0x40);
     if(!placement || !Field<void*>(gameBase,0x3a05fc)) return;
-    Vec3 world={};
     stage="get placement";
     void* pos=Native<Position>(0x137075)(placement);
-    stage="transform hit position";
-    Native<Transform>(0x26653b)(pos,&world);
-    if(!Finite(world.x)||!Finite(world.y)||!Finite(world.z)) return;
-    world.y+=2.0f;
+    if(!pos) return;
+    const SiegePos siegePos=*reinterpret_cast<const SiegePos*>(pos);
+    if(!Finite(siegePos.pos.x)||!Finite(siegePos.pos.y)||!Finite(siegePos.pos.z)) return;
     const float remaining=newLife>0?newLife:0;
     const float loss=oldLife-remaining;
     if(loss<=0 || !Finite(loss)) return;
-    Hit hit={world,loss,GetTickCount(),true};
     AcquireSRWLockExclusive(&hitLock);
-    hits[nextHit++%128]=hit;
+    const DWORD now=GetTickCount();
+    Hit* match=nullptr;
+    Hit* freeSlot=nullptr;
+    for(auto& h:hits) {
+        if(h.active) {
+            if(h.target==go && now-h.lastHit<kBatchDebounceMs) {
+                match=&h;
+                break;
+            }
+        } else if(!freeSlot) {
+            freeSlot=&h;
+        }
+    }
+    if(match) {
+        match->siegePos=siegePos;
+        match->loss+=loss;
+        match->lastHit=now;
+    } else {
+        Hit* slot=freeSlot?freeSlot:&hits[nextHit++%128];
+        *slot={go,siegePos,loss,now,true};
+    }
     ReleaseSRWLockExclusive(&hitLock);
 }
 
@@ -69,18 +89,18 @@ static void SetNativeString(GameString* s,const char* value) {
 }
 static void __cdecl RenderHits() {
     Hit visible[128]; unsigned count=0;
-    const DWORD now=GetTickCount();
     const bool offline=Offline();
     AcquireSRWLockExclusive(&hitLock);
+    const DWORD now=GetTickCount();
     for(auto& h:hits) {
-        if(!offline || now-h.born>=1150) h.active=false;
+        if(!offline || now-h.lastHit>=kBatchDebounceMs+kFloatDurationMs) h.active=false;
         if(h.active) visible[count++]=h;
     }
     ReleaseSRWLockExclusive(&hitLock);
     if(!count) return;
     void* shell=Field<void*>(gameBase,0x3a065c);
     void* services=Field<void*>(gameBase,0x3a0644);
-    if(!shell || !services) return;
+    if(!shell || !services || !Field<void*>(gameBase,0x3a05fc)) return;
     void* renderer=Field<void*>(services,0x1e0);
     if(!renderer) return;
     if(!textWindow) {
@@ -99,11 +119,18 @@ static void __cdecl RenderHits() {
     const int width=Field<int>(shell,0x60),height=Field<int>(shell,0x64);
     for(unsigned i=0;i<count;i++) {
         const Hit& h=visible[i];
+        SiegePos sp=h.siegePos;
+        Vec3 world={};
+        stage="transform hit position";
+        Native<Transform>(0x26653b)(&sp,&world);
+        if(!Finite(world.x)||!Finite(world.y)||!Finite(world.z)) continue;
+        world.y+=2.0f;
         Vec3 screen={};
         stage="project hit position";
-        Native<Project>(0x2536f2)(renderer,&screen,&h.world);
+        Native<Project>(0x2536f2)(renderer,&screen,&world);
         if(!Finite(screen.x)||!Finite(screen.y)||screen.x<0||screen.x>width||screen.y<0||screen.y>height) continue;
-        const float t=static_cast<float>(now-h.born)/1150.0f;
+        const DWORD age=now-h.lastHit;
+        const float t=age<=kBatchDebounceMs?0.0f:static_cast<float>(age-kBatchDebounceMs)/static_cast<float>(kFloatDurationMs);
         const int x=static_cast<int>(screen.x);
         const int y=static_cast<int>(screen.y-42*t);
         char number[32];
